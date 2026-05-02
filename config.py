@@ -1,8 +1,7 @@
 """Project-wide configuration.
 
 All hyperparameters and paths live here. Values can be overridden via
-environment variables, which makes it easy to switch behavior between
-local Mac development and Colab training without code edits.
+environment variables.
 """
 from __future__ import annotations
 
@@ -41,8 +40,8 @@ def get_device() -> torch.device:
 
 DEVICE: torch.device = get_device()
 
-# Default backbone: small on Mac/CPU, large on CUDA.
-_default_model = "resnet50" if DEVICE.type == "cuda" else "resnet18"
+# Default backbone: CheXNet's DenseNet-121 on GPU, ResNet-18 on CPU/MPS for speed.
+_default_model = "densenet121" if DEVICE.type == "cuda" else "resnet18"
 MODEL_NAME: str = os.getenv("MODEL_NAME", _default_model)
 
 BATCH_SIZE: int = int(os.getenv("BATCH_SIZE", 32 if DEVICE.type == "cuda" else 16))
@@ -51,27 +50,36 @@ PIN_MEMORY: bool = DEVICE.type == "cuda"
 
 
 # --- Data ---------------------------------------------------------------
-IMAGE_SIZE: int = int(os.getenv("IMAGE_SIZE", 224))
-RESIZE_SIZE: int = int(os.getenv("RESIZE_SIZE", 256))
+# 320x320 captures more pathology than 224 on chest X-rays (CheXpert paper).
+IMAGE_SIZE: int = int(os.getenv("IMAGE_SIZE", 320 if DEVICE.type == "cuda" else 224))
+RESIZE_SIZE: int = int(os.getenv("RESIZE_SIZE", IMAGE_SIZE + 32))
 
-# Patient-level split ratios. Train + val + test must sum to 1.0.
 TRAIN_RATIO: float = float(os.getenv("TRAIN_RATIO", 0.70))
 VAL_RATIO: float = float(os.getenv("VAL_RATIO", 0.15))
 TEST_RATIO: float = float(os.getenv("TEST_RATIO", 0.15))
 
-# ImageNet stats — used because we transfer-learn from ImageNet weights.
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 # --- Training -----------------------------------------------------------
-EPOCHS: int = int(os.getenv("EPOCHS", 10))
+EPOCHS: int = int(os.getenv("EPOCHS", 15))
 LEARNING_RATE: float = float(os.getenv("LEARNING_RATE", 1e-4))
-WEIGHT_DECAY: float = float(os.getenv("WEIGHT_DECAY", 1e-5))
+WEIGHT_DECAY: float = float(os.getenv("WEIGHT_DECAY", 1e-4))
 SEED: int = int(os.getenv("SEED", 42))
 
-LR_SCHEDULER_PATIENCE: int = int(os.getenv("LR_SCHEDULER_PATIENCE", 2))
-LR_SCHEDULER_FACTOR: float = float(os.getenv("LR_SCHEDULER_FACTOR", 0.5))
+WARMUP_EPOCHS: int = int(os.getenv("WARMUP_EPOCHS", 1))
+
+# Focal loss params (Lin et al., 2017). gamma=0 collapses to BCE.
+USE_FOCAL_LOSS: bool = os.getenv("USE_FOCAL_LOSS", "1") == "1"
+FOCAL_GAMMA: float = float(os.getenv("FOCAL_GAMMA", 2.0))
+LABEL_SMOOTHING: float = float(os.getenv("LABEL_SMOOTHING", 0.05))
+
+USE_AMP: bool = os.getenv("USE_AMP", "1") == "1" and DEVICE.type == "cuda"
+USE_EMA: bool = os.getenv("USE_EMA", "1") == "1"
+EMA_DECAY: float = float(os.getenv("EMA_DECAY", 0.9995))
+
+USE_RANDAUGMENT: bool = os.getenv("USE_RANDAUGMENT", "1") == "1"
 
 
 # --- Class definitions --------------------------------------------------
@@ -79,5 +87,6 @@ CLASS_NAMES = ["No Pneumonia", "Pneumonia"]
 POSITIVE_LABEL = "Pneumonia"
 
 
-# --- Streamlit ----------------------------------------------------------
+# --- Streamlit / inference ---------------------------------------------
 DEFAULT_THRESHOLD: float = float(os.getenv("DEFAULT_THRESHOLD", 0.5))
+USE_TTA: bool = os.getenv("USE_TTA", "1") == "1"

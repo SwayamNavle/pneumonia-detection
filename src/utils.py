@@ -121,18 +121,18 @@ def plot_confusion_matrix(
 def plot_training_curves(
     history: Mapping[str, Sequence[float]], save_path: Path | str
 ) -> None:
-    """Plot loss and val AUC over epochs.
-
-    ``history`` should contain at least ``train_loss``, ``val_loss``, ``val_auc``.
-    """
+    """Plot loss, val AUC, and val F1 over epochs."""
     epochs = range(1, len(history["train_loss"]) + 1)
+    has_f1 = "val_f1" in history and len(history["val_f1"]) == len(history["train_loss"])
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+    n = 3 if has_f1 else 2
+    fig, axes = plt.subplots(1, n, figsize=(5 * n, 4))
+    ax1, ax2 = axes[0], axes[1]
 
     ax1.plot(epochs, history["train_loss"], label="Train", marker="o")
     ax1.plot(epochs, history["val_loss"], label="Val", marker="o")
     ax1.set_xlabel("Epoch")
-    ax1.set_ylabel("Loss (BCEWithLogits)")
+    ax1.set_ylabel("Loss")
     ax1.set_title("Training / Validation Loss")
     ax1.legend()
     ax1.grid(alpha=0.3)
@@ -144,6 +144,16 @@ def plot_training_curves(
     ax2.set_ylim(0, 1)
     ax2.legend()
     ax2.grid(alpha=0.3)
+
+    if has_f1:
+        ax3 = axes[2]
+        ax3.plot(epochs, history["val_f1"], label="Val F1*", marker="o", color="tab:red")
+        ax3.set_xlabel("Epoch")
+        ax3.set_ylabel("F1 (best threshold)")
+        ax3.set_title("Validation F1")
+        ax3.set_ylim(0, 1)
+        ax3.legend()
+        ax3.grid(alpha=0.3)
 
     plt.tight_layout()
     plt.savefig(save_path, dpi=150)

@@ -3,17 +3,17 @@
 Notes
 -----
 - Pneumonia is encoded as binary: 1 if "Pneumonia" appears in
-  ``Finding Labels``, 0 otherwise. The dataset is multi-label, but for
-  this project we collapse to a binary problem.
-- Splits are patient-level via ``GroupShuffleSplit`` on ``Patient ID``
-  to prevent leakage. Models that train on one image of a patient and
-  test on another have inflated metrics.
-- ``data/`` may be a symlink (e.g. into Google Drive). pathlib handles
-  this transparently.
+  ``Finding Labels``, 0 otherwise.
+- Splits are patient-level via ``GroupShuffleSplit`` to prevent leakage.
+- The Kaggle NIH dataset extracts to ``images_001/images/``,
+  ``images_002/images/``, ..., ``images_012/images/``. We index every
+  PNG in those subfolders so callers can pass either a flat directory
+  or the raw multi-folder layout.
 """
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from pathlib import Path
 from typing import Tuple
 
@@ -30,6 +30,22 @@ import config
 logger = logging.getLogger("pneumonia")
 
 
+@lru_cache(maxsize=4)
+def _index_image_dir(image_dir: str) -> dict:
+    """Return a {filename: absolute_path} index of every PNG under image_dir.
+
+    Handles both flat layouts and the NIH Kaggle multi-folder layout
+    (images_001/images/*.png ...). Cached so we don't re-scan 112k files.
+    """
+    root = Path(image_dir)
+    if not root.exists():
+        return {}
+    index: dict = {}
+    for p in root.rglob("*.png"):
+        index.setdefault(p.name, p)
+    return index
+
+
 class ChestXrayDataset(Dataset):
     """Binary chest X-ray dataset for pneumonia classification."""
 
@@ -42,14 +58,15 @@ class ChestXrayDataset(Dataset):
         self.df = df.reset_index(drop=True)
         self.image_dir = Path(image_dir)
         self.transform = transform
+        self._index = _index_image_dir(str(self.image_dir))
 
     def __len__(self) -> int:
         return len(self.df)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         row = self.df.iloc[idx]
-        img_path = self.image_dir / row["Image Index"]
-        # NIH images are grayscale PNGs; ResNet expects 3 channels.
+        name = row["Image Index"]
+        img_path = self._index.get(name) or (self.image_dir / name)
         image = Image.open(img_path).convert("RGB")
         if self.transform is not None:
             image = self.transform(image)
@@ -60,15 +77,25 @@ class ChestXrayDataset(Dataset):
 def get_transforms(train: bool) -> transforms.Compose:
     """Build train- or eval-time torchvision transforms."""
     if train:
-        return transforms.Compose([
+        ops = [
             transforms.Resize(config.RESIZE_SIZE),
-            transforms.CenterCrop(config.IMAGE_SIZE),
+            transforms.RandomResizedCrop(
+                config.IMAGE_SIZE, scale=(0.85, 1.0), ratio=(0.95, 1.05)
+            ),
             transforms.RandomHorizontalFlip(),
             transforms.RandomRotation(10),
-            transforms.ColorJitter(brightness=0.1, contrast=0.1),
+        ]
+        if getattr(config, "USE_RANDAUGMENT", False):
+            # Conservative RandAugment for medical imaging — avoid heavy color ops
+            ops.append(transforms.RandAugment(num_ops=2, magnitude=7))
+        else:
+            ops.append(transforms.ColorJitter(brightness=0.1, contrast=0.1))
+        ops += [
             transforms.ToTensor(),
             transforms.Normalize(config.IMAGENET_MEAN, config.IMAGENET_STD),
-        ])
+            transforms.RandomErasing(p=0.25, scale=(0.02, 0.1)),
+        ]
+        return transforms.Compose(ops)
     return transforms.Compose([
         transforms.Resize(config.RESIZE_SIZE),
         transforms.CenterCrop(config.IMAGE_SIZE),
@@ -78,21 +105,14 @@ def get_transforms(train: bool) -> transforms.Compose:
 
 
 def _filter_existing_images(df: pd.DataFrame, image_dir: Path) -> pd.DataFrame:
-    """Drop CSV rows whose image file isn't on disk.
-
-    The full NIH dataset has 112,120 images. When running a subset on
-    Mac, most images won't exist locally — silently filter them.
-    """
-    available = {p.name for p in image_dir.glob("*.png")}
+    """Drop CSV rows whose image file isn't on disk (recursive search)."""
+    available = set(_index_image_dir(str(image_dir)).keys())
     if len(available) < 1000:
         logger.warning(
             "Only %d images found under %s. Running in subset/dev mode?",
             len(available),
             image_dir,
         )
-    if Path(image_dir).is_symlink():
-        logger.info("Using dataset from Drive symlink: %s", image_dir)
-
     keep = df["Image Index"].isin(available)
     dropped = (~keep).sum()
     if dropped:
@@ -109,6 +129,17 @@ def load_and_split_data(
     csv_path = Path(csv_path)
     image_dir = Path(image_dir)
 
+    # Fall back to data/ root if the user pointed us at a missing flat images/ dir
+    # but the NIH multi-folder layout exists one level up.
+    if not image_dir.exists() or not any(image_dir.rglob("*.png")):
+        parent = image_dir.parent
+        if any(parent.rglob("*.png")):
+            logger.info(
+                "images/ not found at %s — falling back to recursive scan of %s",
+                image_dir, parent,
+            )
+            image_dir = parent
+
     df = pd.read_csv(csv_path)
     df["pneumonia"] = df["Finding Labels"].str.contains(
         config.POSITIVE_LABEL, case=False, na=False
@@ -122,7 +153,6 @@ def load_and_split_data(
 
     groups = df["Patient ID"].values
 
-    # Two-stage GroupShuffleSplit: first hold out (val + test), then split it.
     val_test_size = config.VAL_RATIO + config.TEST_RATIO
     gss1 = GroupShuffleSplit(n_splits=1, test_size=val_test_size, random_state=seed)
     train_idx, val_test_idx = next(gss1.split(df, groups=groups))
@@ -139,7 +169,6 @@ def load_and_split_data(
     val_df = val_test_df.iloc[val_idx].reset_index(drop=True)
     test_df = val_test_df.iloc[test_idx].reset_index(drop=True)
 
-    # Sanity check: no patient should appear in two splits.
     train_p, val_p, test_p = (
         set(train_df["Patient ID"]),
         set(val_df["Patient ID"]),
@@ -184,6 +213,12 @@ def get_dataloaders(
     num_workers: int = config.NUM_WORKERS,
     pin_memory: bool = config.PIN_MEMORY,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
+    image_dir = Path(image_dir)
+    if not image_dir.exists() or not any(image_dir.rglob("*.png")):
+        parent = image_dir.parent
+        if any(parent.rglob("*.png")):
+            image_dir = parent
+
     train_ds = ChestXrayDataset(train_df, image_dir, get_transforms(train=True))
     val_ds = ChestXrayDataset(val_df, image_dir, get_transforms(train=False))
     test_ds = ChestXrayDataset(test_df, image_dir, get_transforms(train=False))
@@ -196,6 +231,7 @@ def get_dataloaders(
         sampler=train_sampler,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=num_workers > 0,
     )
     val_loader = DataLoader(
         val_ds,
@@ -203,6 +239,7 @@ def get_dataloaders(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=num_workers > 0,
     )
     test_loader = DataLoader(
         test_ds,
@@ -210,6 +247,7 @@ def get_dataloaders(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=num_workers > 0,
     )
     return train_loader, val_loader, test_loader
 
